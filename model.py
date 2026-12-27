@@ -1,5 +1,19 @@
+"""Train and evaluate the classifier and two regressors, then generate Fig. S5.
+
+Use the first workbook column for unique sample IDs, in the same order in each
+pair. Spectral headers are wavelengths (nm). Concentrations retain their input
+units. Prediction and error tables use one row per test ID and leave cells
+blank when an analyte's reference concentration does not exceed EPSILON.
+
+Set GRADIENT_SPEC_PATH and GRADIENT_REG_PATH to measured single-component
+workbooks for panel C. Without them, panels A, B, D and E are still generated.
+The interpretability folder contains the figure, the numerical profiles and
+rank correlations in Interpretability.xlsx, and per-sample Signed_SHAP.csv.
+"""
+
 # ===================== 1. Imports =====================
 import os
+from pathlib import Path
 import pandas as pd
 import numpy as np
 import matplotlib.pyplot as plt
@@ -9,6 +23,8 @@ from sklearn.preprocessing import StandardScaler, MinMaxScaler, MaxAbsScaler
 from sklearn.metrics import accuracy_score, f1_score, r2_score, mean_squared_error, mean_absolute_error, \
     confusion_matrix
 from scipy.signal import savgol_filter
+from scipy.stats import spearmanr
+from matplotlib.colors import LinearSegmentedColormap
 import torch
 import torch.nn as nn
 from torch.utils.data import Dataset, DataLoader
@@ -49,6 +65,16 @@ CONFIG = {
 
     "SAVE_DIR": "./results",
     "EPSILON": 1e-4,
+
+    # Post-training analysis (Fig. S5). No training or model selection uses these outputs.
+    "INTERPRETABILITY": True,
+    "BAND_WIDTH": 8,  # Consecutive wavelength positions per nonoverlapping band
+    "SHAP_SAMPLES": 256,
+    "SHAP_COALITIONS": 1024,  # Includes paired complements
+    "CONCENTRATION_UNIT": "mg/L",  # Display only, no conversion
+    # Optional measured data for panel C, with the same column layout as the main inputs.
+    "GRADIENT_SPEC_PATH": "./gradient_absorbance.xlsx",
+    "GRADIENT_REG_PATH": "./gradient_concentrations.xlsx",
 
     "SPEC_PATH": "./absorbance.xlsx",
     "REG_PATH": "./Concentration (Enhanced).xlsx"
@@ -233,13 +259,19 @@ def get_scaler(mode):
     return None
 
 
+def spectral_derivative(spectra):
+    return savgol_filter(spectra, window_length=15, polyorder=2, deriv=1, axis=1)
+
+
 def load_data_and_preprocess():
     print("\nLoading spectra and concentration labels and splitting the dataset...")
 
     spec_df = pd.read_excel(CONFIG["SPEC_PATH"], index_col=0)
-    X = savgol_filter(spec_df.values.astype(float), window_length=15, polyorder=2, deriv=1, axis=1)
+    X = spectral_derivative(spec_df.values.astype(float))
 
     reg_df = pd.read_excel(CONFIG["REG_PATH"], header=0, index_col=0)
+    if not spec_df.index.is_unique or spec_df.index.hasnans or not spec_df.index.equals(reg_df.index):
+        raise ValueError("Spectra and concentrations need matching unique sample IDs in the same order.")
 
     hms_cols = [c for c in CONFIG["HMS_COLS"] if c in reg_df.columns]
     pfas_cols = [c for c in CONFIG["PFAS_COLS"] if c in reg_df.columns]
@@ -248,8 +280,9 @@ def load_data_and_preprocess():
     y_reg_all = reg_df[all_cols].values.astype(float)
     y_cls_all = (y_reg_all > CONFIG["EPSILON"]).astype(float)
 
-    X_temp, X_test, y_cls_temp, y_cls_test, y_reg_temp, y_reg_test = train_test_split(
-        X, y_cls_all, y_reg_all, test_size=CONFIG["TEST_SIZE"], random_state=CONFIG["RANDOM_SEED"]
+    X_temp, X_test, y_cls_temp, y_cls_test, y_reg_temp, y_reg_test, _, test_ids = train_test_split(
+        X, y_cls_all, y_reg_all, spec_df.index.to_numpy(),
+        test_size=CONFIG["TEST_SIZE"], random_state=CONFIG["RANDOM_SEED"]
     )
     X_train, X_val, y_cls_train, y_cls_val, y_reg_train, y_reg_val = train_test_split(
         X_temp, y_cls_temp, y_reg_temp, test_size=0.2, random_state=CONFIG["RANDOM_SEED"]
@@ -257,6 +290,7 @@ def load_data_and_preprocess():
 
     y_reg_test_original = y_reg_test.copy()
 
+    scaler_X = None
     if CONFIG["PREPROCESS_X"]:
         scaler_X = get_scaler(CONFIG["X_MODE"])
         X_train = scaler_X.fit_transform(X_train)
@@ -292,13 +326,20 @@ def load_data_and_preprocess():
     train_set = SpecDataset(X_train, y_cls_train, y_hms_train, y_pfas_train)
     val_set = SpecDataset(X_val, y_cls_val, y_hms_val, y_pfas_val)
     test_set = SpecDataset(X_test, y_cls_test, y_hms_test, y_pfas_test)
+    test_set.sample_ids = test_ids
+    if CONFIG["INTERPRETABILITY"]:
+        test_set.wavelengths = spec_df.columns.to_numpy(float)
+        test_set.scaler_x = scaler_X
+        # Zero on the standardized scale is the training-set mean, not the test mean.
+        test_set.reference = np.zeros(X.shape[1]) if isinstance(scaler_X, StandardScaler) else X_train.mean(0)
 
     train_loader = DataLoader(train_set, batch_size=CONFIG["BATCH_SIZE"], shuffle=True)
     val_loader = DataLoader(val_set, batch_size=CONFIG["BATCH_SIZE"], shuffle=False)
     test_loader = DataLoader(test_set, batch_size=CONFIG["BATCH_SIZE"], shuffle=False)
 
     # Save the fitted scalers alongside the model checkpoints.
-    joblib.dump(scaler_X, os.path.join(CONFIG["SAVE_DIR"], 'scaler_X.pkl'))
+    if scaler_X is not None:
+        joblib.dump(scaler_X, os.path.join(CONFIG["SAVE_DIR"], 'scaler_X.pkl'))
     if scaler_hms is not None:
         joblib.dump(scaler_hms, os.path.join(CONFIG["SAVE_DIR"], 'scaler_hms.pkl'))
     if scaler_pfas is not None:
@@ -469,8 +510,10 @@ def evaluate_pipeline(model_cls, model_hms, model_pfas, test_loader, hms_cols, p
         print(f"    * [{name:6s}]: Acc = {accuracy_score(y_cls_test[:, i], y_cls_pred_final[:, i]):.5f}")
 
     print("\n------ Regression metrics ------")
-    pred_result_df = pd.DataFrame()
-    rel_error_df = pd.DataFrame()  # Absolute relative errors by analyte
+    # Keep one row per test sample. Missing cells mean the reference was not positive.
+    sample_index = pd.Index(test_loader.dataset.sample_ids, name="Sample_ID")
+    pred_result_df = pd.DataFrame(index=sample_index)
+    rel_error_df = pd.DataFrame(index=sample_index)
     r2_scores, rmse_scores, mae_scores = [], [], []
 
     for i, name in enumerate(all_cols):
@@ -504,20 +547,19 @@ def evaluate_pipeline(model_cls, model_hms, model_pfas, test_loader, hms_cols, p
 
         print(f"  - [{name:6s}]: R2={r2:.5f} | RMSE={rmse:.5f} | MAE={mae:.5f}")
 
-        # Store reference-positive pairs for each analyte separately.
-        pred_result_df[f"True_{name}"] = pd.Series(y_true)
-        pred_result_df[f"Pre_{name}"] = pd.Series(y_pred)
-
-        rel_error_df[f"{name}_RE(%)"] = pd.Series(re)
+        # Place each positive pair at its original sample ID, including zero predictions.
+        pred_result_df.loc[mask, f"True_{name}"] = y_true
+        pred_result_df.loc[mask, f"Pre_{name}"] = y_pred
+        rel_error_df.loc[mask, f"{name}_RE(%)"] = re
 
     # Export predictions and errors in separate files.
     pred_csv_path = os.path.join(save_dir, "test_concentration_predictions.csv")
-    pred_result_df.to_csv(pred_csv_path, index_label="Row", encoding="utf-8-sig")
+    pred_result_df.to_csv(pred_csv_path, encoding="utf-8-sig")
     print(f"Predictions saved to {pred_csv_path}")
 
     # Write the error table to an Excel workbook.
     re_xlsx_path = os.path.join(save_dir, "test_relative_errors.xlsx")
-    rel_error_df.to_excel(re_xlsx_path, index_label="Row")
+    rel_error_df.to_excel(re_xlsx_path)
     print(f"Relative errors saved to {re_xlsx_path}")
 
     # ===================== Relative error boxplots =====================
@@ -604,6 +646,296 @@ def evaluate_pipeline(model_cls, model_hms, model_pfas, test_loader, hms_cols, p
     plt.close(fig_cm)
 
 
+# ===================== 8. Spectral interpretability (Fig. S5) =====================
+def grouped_kernel_shap(predict, X, base, reference, band_index):
+    """Sample paired coalitions from the Shapley kernel with a fixed reference.
+
+    Sampling the size with probability proportional to 1 / (s * (M - s))
+    and then a uniform subset of that size incorporates the kernel weights.
+    The empty and full coalitions are equality constraints, not sampled rows.
+    """
+    m = int(band_index[-1]) + 1
+    k = CONFIG["SHAP_COALITIONS"]
+    n = min(len(X), CONFIG["SHAP_SAMPLES"])
+    if m < 2 or n < 1 or k % 2 or k < 2 * (m - 1):
+        raise ValueError("Need at least two bands, one sample and enough paired coalitions.")
+    rng = np.random.default_rng(CONFIG["RANDOM_SEED"])
+    idx = rng.choice(len(X), n, replace=False)
+    sizes = np.arange(1, m)
+    weights = 1.0 / (sizes * (m - sizes))
+    null = predict(reference.expand(min(len(X), CONFIG["BATCH_SIZE"]), -1).contiguous())[0]
+    phi = np.empty((n, m, base.shape[1]), dtype=float)
+    for j, i in enumerate(idx):
+        s = rng.choice(sizes, size=k // 2, p=weights / weights.sum())
+        subsets = rng.random((k // 2, m)).argsort(1).argsort(1) < s[:, None]
+        mask = np.stack([subsets, ~subsets], axis=1).reshape(k, m)
+        keep = torch.as_tensor(mask[:, band_index], device=X.device)
+        outputs = predict(torch.where(keep, X[int(i)], reference))
+        # Eliminate the last coefficient to enforce sum(phi) = f(x) - f(reference).
+        design = mask.astype(float)
+        last = design[:, -1:]
+        delta = base[i] - null
+        beta, _, rank, _ = np.linalg.lstsq(
+            design[:, :-1] - last, outputs - null - last * delta, rcond=None
+        )
+        if rank != m - 1:
+            raise ValueError("Rank-deficient KernelSHAP design. Increase SHAP_COALITIONS.")
+        phi[j, :-1] = beta
+        phi[j, -1] = delta - beta.sum(axis=0)
+        if (j + 1) % 16 == 0 or j + 1 == n:
+            print(f"  KernelSHAP: {j + 1}/{n}", flush=True)
+    np.testing.assert_allclose(phi.sum(1) + null, base[idx], rtol=1e-8, atol=1e-9)
+    return idx, phi, null
+
+
+def measured_band_response(names, wavelengths, bands, scaler_x):
+    """Panel C uses separate measured single-analyte series, never model predictions."""
+    spec, labels = Path(CONFIG["GRADIENT_SPEC_PATH"]), Path(CONFIG["GRADIENT_REG_PATH"])
+    if not spec.is_file() and not labels.is_file():
+        print("Fig. S5C omitted: no measured gradient workbooks supplied.")
+        return None
+    if not spec.is_file() or not labels.is_file():
+        raise FileNotFoundError("Panel C requires both measured gradient workbooks.")
+    a = pd.read_excel(spec, index_col=0)
+    c = pd.read_excel(labels, index_col=0)[names]
+    if not a.index.is_unique or not a.index.equals(c.index):
+        raise ValueError("The two gradient workbooks must have matching, unique sample IDs.")
+    if not np.array_equal(a.columns.to_numpy(float), wavelengths):
+        raise ValueError("Measured gradient and model wavelengths must match.")
+    conc = c.to_numpy(float)
+    if not np.isfinite(conc).all() or (conc < 0).any() or not ((conc > 0).sum(1) == 1).all():
+        raise ValueError("Each gradient row must contain a single positive analyte.")
+    derivative = spectral_derivative(a.to_numpy(float))
+    if scaler_x is not None:
+        derivative = scaler_x.transform(derivative)
+    slopes = []
+    for name in names:
+        v = c[name].to_numpy(float)
+        use = v > 0
+        if np.unique(v[use]).size < 2:
+            raise ValueError(f"Need at least two distinct positive concentrations for {name}.")
+        slopes.append(np.polyfit(v[use], derivative[use], 1)[0])
+    magnitude = np.abs(np.column_stack(slopes))
+    return normalize_profiles(np.stack([magnitude[b].mean(0) for b in bands]))
+
+
+def normalize_profiles(values):
+    maxima = values.max(axis=0)
+    return np.divide(values, maxima, out=np.zeros_like(values), where=maxima > 0)
+
+
+@torch.inference_mode()
+def interpret_spectra(models, test_set, scalers, names, save_dir):
+    """Occlude the full test set. Compare both methods on the same random subset."""
+    classifier, hms, pfas = (model.eval() for model in models)
+    scaler_hms, scaler_pfas = scalers
+    wave = test_set.wavelengths
+    width = CONFIG["BAND_WIDTH"]
+    if width < 1 or len(wave) <= width or not np.isfinite(wave).all() or (np.diff(wave) <= 0).any():
+        raise ValueError("Expected increasing numeric wavelength headers and at least two bands.")
+    bands = [slice(i, min(i + width, len(wave))) for i in range(0, len(wave), width)]
+    band_index = np.arange(len(wave)) // width
+    measured = measured_band_response(names, wave, bands, test_set.scaler_x)
+    X = test_set.X.to(DEVICE)
+    n = len(names)
+    h = sum(name in CONFIG["HMS_COLS"] for name in names)
+    reference = X.new_tensor(test_set.reference).reshape(1, -1)
+
+    def predict(x):
+        # All regression outputs are explained BEFORE classification gating.
+        parts = []
+        for batch in x.unsqueeze(-1).split(CONFIG["BATCH_SIZE"]):
+            parts.append(torch.cat((classifier(batch).sigmoid(), hms(batch)[0], pfas(batch)[0]), dim=1))
+        output = torch.cat(parts).cpu().numpy().astype(float)
+        output[:, n:n+h] = inverse_transform_target(output[:, n:n+h], scaler_hms, CONFIG["HMS_Y_MODE"])
+        output[:, n+h:] = inverse_transform_target(output[:, n+h:], scaler_pfas, CONFIG["PFAS_Y_MODE"])
+        if not np.isfinite(output).all():
+            raise ValueError("Non-finite output encountered during interpretation.")
+        return output
+
+    print(f"Interpreting {len(X)} test spectra across {len(bands)} bands.", flush=True)
+    base = predict(X)
+    changes = np.empty((len(bands), *base.shape))
+    for j, band in enumerate(bands):
+        masked = X.clone()
+        masked[:, band] = reference[:, band]
+        changes[j] = np.abs(predict(masked) - base)
+        if (j + 1) % 5 == 0 or j + 1 == len(bands):
+            print(f"  Occlusion: {j + 1}/{len(bands)}", flush=True)
+    idx, phi, null = grouped_kernel_shap(predict, X, base, reference, band_index)
+    # Report probability changes in percentage points, concentrations in the input unit.
+    scale = np.repeat([100.0, 1.0], len(names))
+    full = changes.mean(axis=1) * scale
+    matched = changes[:, idx].mean(axis=1) * scale
+    signed = phi * scale
+    shap = np.abs(signed).mean(axis=0)
+    write_interpretation(Path(save_dir) / "interpretability", names, test_set.sample_ids,
+                         wave, bands, full, measured, matched, shap, idx, signed,
+                         null * scale, base[idx] * scale)
+
+
+def write_interpretation(dest, names, ids, wave, bands, full, measured, matched, shap,
+                         idx, signed, null, outputs):
+    """Save the values behind each panel, signed attributions and sample-level checks."""
+    dest.mkdir(parents=True, exist_ok=True)
+    limits = [(wave[b.start], wave[b.stop - 1]) for b in bands]
+    labels = [f"{lo:g}-{hi:g}" for lo, hi in limits]
+    centers = np.array([wave[b].mean() for b in bands])
+    coordinates = pd.DataFrame({
+        "Start_nm": [x[0] for x in limits], "End_nm": [x[1] for x in limits], "Center_nm": centers
+    })
+    n = len(names)
+    tasks = ["Probability"] * n + ["Regression"] * n
+    units = ["percentage points"] * n + [CONFIG["CONCENTRATION_UNIT"]] * n
+
+    def correlations(x, y):
+        if np.ptp(x) == 0 or np.ptp(y) == 0:
+            return np.nan  # Constant profiles have no rank correlation.
+        return spearmanr(x, y)[0]
+
+    def top_band(values):
+        return labels[values.argmax()] if np.ptp(values) else None
+
+    rho = np.array([correlations(x, y) for x, y in zip(matched.T, shap.T)])
+    medians = [np.nanmedian(r) if np.isfinite(r).any() else np.nan for r in (rho[:n], rho[n:])]
+    agreement = pd.DataFrame({
+        "Task": tasks, "Target": names * 2, "Unit": units,
+        "Full_occlusion_nm": [top_band(x) for x in full.T],
+        "Matched_occlusion_nm": [top_band(x) for x in matched.T],
+        "KernelSHAP_nm": [top_band(x) for x in shap.T],
+        "Spearman_rho_matched": rho,
+    })
+    summary = pd.DataFrame({
+        "Task": ["Probability", "Regression"], "Median_Spearman_rho": medians,
+        "Test_samples": len(ids), "Matched_samples": len(idx), "Bands": len(bands),
+        "Band_width_points": CONFIG["BAND_WIDTH"], "Coalitions_per_sample": CONFIG["SHAP_COALITIONS"],
+        "Sampling_seed": CONFIG["RANDOM_SEED"], "Panel_C_included": measured is not None,
+    })
+    sheets = {"Summary": summary, "Agreement": agreement}
+    for title, values in (("A_Probability_pp", full[:, :n]), ("B_Regression", full[:, n:]),
+                          ("C_Relative_slope", measured)):
+        if values is not None:
+            sheets[title] = pd.concat([coordinates, pd.DataFrame(values, columns=names)], axis=1)
+
+    # D and E use precisely the same sample IDs for both methods. Normalize for plotting only.
+    signed_columns = {"Sample_ID": ids[idx]}
+    check = {"Sample_ID": ids[idx]}
+    for k, panel in enumerate(("D_Probability_pp", "E_Regression")):
+        curves = {}
+        for j, name in enumerate(names):
+            i = k * n + j
+            curves[f"{name}_Occlusion"] = matched[:, i]
+            curves[f"{name}_KernelSHAP"] = shap[:, i]
+            key = f"{tasks[i]}_{name}"
+            check[key + "_reference"] = null[i]
+            check[key + "_output"] = outputs[:, i]
+            for band, label in enumerate(labels):
+                signed_columns[f"{key}_{label}"] = signed[:, band, i]
+        sheets[panel] = pd.concat([coordinates, pd.DataFrame(curves)], axis=1)
+    sheets["Matched_outputs"] = pd.DataFrame(check)
+    # Signed probability attributions, reference values and outputs are on a 0-100 scale.
+    pd.DataFrame(signed_columns).to_csv(dest / "Signed_SHAP.csv", index=False, encoding="utf-8-sig")
+    with pd.ExcelWriter(dest / "Interpretability.xlsx", engine="openpyxl") as writer:
+        for title, table in sheets.items():
+            table.to_excel(writer, sheet_name=title, index=False, freeze_panes=(1, 1))
+            ws = writer.sheets[title]
+            ws.auto_filter.ref = ws.dimensions
+            for cell in ws[1]:
+                ws.column_dimensions[cell.column_letter].width = max(18, len(str(cell.value)) + 4)
+
+    print(agreement.to_string(index=False, float_format=lambda value: f"{value:.4f}"))
+    print(f"Median Spearman rho: probability {medians[0]:.3f}, regression {medians[1]:.3f}")
+    plot_interpretation(dest, names, centers, full, measured, matched, shap, rho)
+    print(f"Interpretability results saved to {dest}")
+
+
+def plot_interpretation(dest, names, centers, full, measured, matched, shap, rho):
+    """Draw the full-test sensitivity maps and matched-sample profiles separately."""
+    n = len(names)
+    palettes = [
+        ["#f5f6fa", "#d4d6eb", "#9b9fd3", "#615fa9", "#332965"],
+        ["#f2f7f7", "#b6dedc", "#51b6b0", "#147986", "#08385a"],
+        ["#fcf6ee", "#f8daac", "#eda85a", "#c35726", "#7b261d"],
+    ]
+    unit = CONFIG["CONCENTRATION_UNIT"]
+    panels = [("A", "Detection probability", "Percentage points", full[:, :n]),
+              ("B", "Concentration before classification gating", unit, full[:, n:])]
+    if measured is not None:
+        panels.append(("C", "Measured single-component response", "Relative slope", measured))
+    ink = "#182c3a"
+    rows = len(panels)
+    height = 1.65 * rows + 0.79 * n + 1.05
+    with plt.rc_context({"font.size": 8, "axes.linewidth": 0.6, "text.color": ink,
+                         "axes.labelcolor": ink, "xtick.color": ink, "ytick.color": ink,
+                         "pdf.fonttype": 42, "axes.edgecolor": "#8799a3"}):
+        fig = plt.figure(figsize=(7.3, height), facecolor="white")
+        # All positions are in inches from the top-left of the page.
+        def axes(x, y, w, h):
+            return fig.add_axes([x / 7.3, 1 - (y + h) / height, w / 7.3, h / height])
+
+        def label(x, y, message, **kwargs):
+            fig.text(x / 7.3, 1 - y / height, message, va="center", **kwargs)
+
+        tick_step = max(1, round(len(centers) / 7))
+        ticks = np.r_[np.arange(0, len(centers) - tick_step, tick_step), len(centers) - 1]
+        for j, (letter, title, unit_label, values) in enumerate(panels):
+            top = 1.65 * j
+            label(0.05, top + 0.14, letter, fontsize=11, weight="bold")
+            label(0.57, top + 0.14, title, fontsize=9)
+            ax = axes(0.57, top + 0.29, 5.74, 1.12)
+            cmap = LinearSegmentedColormap.from_list(letter, palettes[j], N=512)
+            # Round the upper limit up without clipping results from a new training run.
+            peak = values.max() or 1.0
+            if letter == "C":
+                upper = 1.0
+            else:
+                step = 10.0 ** np.floor(np.log10(peak))
+                if peak / step < 5:
+                    step /= 2
+                upper = np.ceil(peak / step) * step
+            image = ax.imshow(values.T, aspect="auto", interpolation="nearest", cmap=cmap,
+                              vmin=0, vmax=upper)
+            ax.set(yticks=np.arange(n), yticklabels=names, xticks=ticks,
+                   xticklabels=[f"{centers[t]:g}" for t in ticks])
+            ax.tick_params(axis="y", length=0)
+            ax.tick_params(axis="x", length=2, pad=2)
+            cb = fig.colorbar(image, cax=axes(6.48, top + 0.29, 0.12, 1.12),
+                              ticks=np.linspace(0, upper, 3 if letter == "C" else 4))
+            cb.ax.tick_params(length=2, labelsize=7, pad=2)
+            label(7.17, top + 0.85, unit_label, ha="center", rotation=90, fontsize=7.5)
+        ax.set_xlabel("Band center (nm)", labelpad=2)
+
+        oc, ks = normalize_profiles(matched), normalize_profiles(shap)
+        start = 1.65 * rows + 0.38
+        for k, title in enumerate(("Detection probability", "Predicted concentration before gating")):
+            x = 0.56 + 3.61 * k
+            label(x - 0.51, start, "DE"[k], fontsize=11, weight="bold")
+            label(x, start, title, fontsize=9)
+            label(x - 0.43, start + 0.79 * n / 2 + 0.17, "Relative importance",
+                  ha="center", rotation=90)
+            for j, name in enumerate(names):
+                i = k * n + j
+                y = start + 0.25 + j * 0.79
+                label(x, y, name, weight="bold")
+                r = f"{rho[i]:.2f}" if np.isfinite(rho[i]) else "n/a"
+                label(x + 2.98, y, f"Spearman ρ = {r}", ha="right", color="#475b67")
+                ax = axes(x, y + 0.10, 2.98, 0.52)
+                ax.axhline(0.5, color="#dbe1e3", lw=0.5, zorder=0)
+                ax.plot(centers, oc[:, i], color="#146389", lw=1, label="Occlusion")
+                ax.plot(centers, ks[:, i], color="#c05220", lw=1, ls="--", label="KernelSHAP")
+                ax.set(ylim=(0, 1.08), yticks=[0, 1], xlim=(centers[0], centers[-1]))
+                ax.spines["top"].set_visible(False)
+                ax.spines["right"].set_visible(False)
+                ax.tick_params(length=2, pad=2, labelbottom=j == n - 1)
+                if j == n - 1:
+                    ax.set_xlabel("Band center (nm)", labelpad=2)
+        handles, titles = ax.get_legend_handles_labels()
+        fig.legend(handles, titles, loc="lower center", ncol=2, frameon=False, handlelength=3)
+        for suffix in ("png", "pdf"):
+            fig.savefig(dest / f"Fig_S5.{suffix}", dpi=600)
+        plt.close(fig)
+
+
 if __name__ == "__main__":
     try:
         (train_loader, val_loader, test_loader, wave_num, hms_cols, pfas_cols,
@@ -627,8 +959,10 @@ if __name__ == "__main__":
                           hms_cols, pfas_cols, scaler_hms, scaler_pfas,
                           y_cls_test, y_reg_test_original, CONFIG["SAVE_DIR"])
 
+        if CONFIG["INTERPRETABILITY"]:
+            interpret_spectra((model_cls, model_hms, model_pfas), test_loader.dataset,
+                              (scaler_hms, scaler_pfas), hms_cols + pfas_cols, CONFIG["SAVE_DIR"])
+
     except Exception as e:
         print(f"\nError: {str(e)}")
-        import traceback
-
-        traceback.print_exc()
+        raise
