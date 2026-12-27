@@ -54,7 +54,9 @@ python model.py
 
 The supplied files support training, evaluation and Fig. S5A, B, D and E after the merge. Set `INTERPRETABILITY` to `False` in `CONFIG` to skip the post-training analysis.
 
-For another dataset, edit `SPEC_PATH`, `REG_PATH` and `SAVE_DIR`. Use matching unique sample IDs in the first column of both files, in the same order. Use increasing numeric wavelengths in nm as spectral column headers and the six analyte names as concentration headers. `CONCENTRATION_UNIT` controls the display label only. The script preserves the input concentration scale.
+For another dataset, edit `SPEC_PATH`, `REG_PATH` and `SAVE_DIR`. Use matching unique sample IDs in the first column of both files, in the same order. Use increasing numeric wavelengths in nm as spectral column headers. `CONCENTRATION_UNIT` controls the display label only. The script preserves the input concentration scale.
+
+Before splitting the dataset, the script checks the six required concentration columns (`As`, `Cr`, `Pb`, `PFBA`, `PFOA` and `PFOS`). It lists any missing columns and stops if a column is missing or a label is blank, nonnumeric or infinite.
 
 Use a separate output directory for each experiment to keep earlier checkpoints and results.
 
@@ -64,7 +66,7 @@ Use a separate output directory for each experiment to keep earlier checkpoints 
 - **Preprocessing.** The script computes a first derivative along each spectrum with a 15-point, second-order Savitzky–Golay filter. It fits the spectral standardizer and both target scalers on training samples only.
 - **Classification.** A reference concentration greater than `1e-4` defines a positive label. Training uses binary cross-entropy with logits. A sigmoid probability above 0.5 gives a positive prediction.
 - **Regression.** Each regressor uses a bias-free linear decoder to reconstruct the preprocessed spectrum from its three scaled concentration predictions. The loss is Smooth L1 (β = 0.1) plus 0.01 times the mean squared reconstruction error.
-- **Model selection.** Each network trains for up to 300 epochs with Adam, an initial learning rate of 0.001 and a batch size of 32. Training stops after 50 epochs without improvement in validation loss. The script restores the best validation checkpoint for each network.
+- **Model selection.** Each network trains for up to 300 epochs with Adam, an initial learning rate of 0.001 and a batch size of 32. Training stops after 50 epochs without improvement in validation loss. Each network restores the checkpoint with the lowest finite validation loss from the current run. If a network never achieves a finite validation loss, the script stops with an error before loading any existing checkpoint for that network.
 - **Inference.** A positive prediction for any analyte in a group activates its regressor. After inverse scaling, the script sets concentrations to zero for individual analytes classified as absent.
 
 ## Spectral interpretability (Fig. S5)
@@ -92,7 +94,11 @@ Use matching unique IDs in the same order and at least two distinct positive con
 
 ## Results
 
-The console reports exact-match accuracy, per-analyte accuracy, R², RMSE and MAE. Each regression metric and its scatter plot use the same reference-positive samples, including missed detections with a predicted concentration of zero. The test set comes from the supplied enhanced dataset. Results for independently measured wastewater samples require a separate evaluation.
+**Classification.** The console and CSV report accuracy, precision, recall and F1-score for each analyte across the full test set. The macro average is the unweighted mean of the six analyte values for each metric. Values are reported on a 0–1 scale. Undefined precision, recall or F1-score is set to zero. The console also reports exact-match accuracy, the fraction of test samples for which all six labels are correct.
+
+**Regression.** The console reports R², RMSE and MAE. For each analyte, these metrics, the scatter plot and absolute relative errors use the same samples with reference concentrations above `1e-4`. Absolute relative error is computed as `100 × |reference − prediction| / reference`. A missed detection has a predicted concentration of zero and an absolute relative error of 100%.
+
+The test set comes from the supplied enhanced dataset. Results for independently measured wastewater samples require a separate evaluation.
 
 The default output directory is `results/`.
 
@@ -100,11 +106,12 @@ The default output directory is `results/`.
 | --- | --- |
 | `Model_Cls.pth`, `Model_HMS.pth`, `Model_PFAs.pth` | Best validation checkpoints |
 | `scaler_X.pkl`, `scaler_hms.pkl`, `scaler_pfas.pkl` | Fitted spectral and concentration scalers |
+| `test_classification_metrics.csv` | Per-analyte accuracy, precision, recall and F1-score with a macro-average row |
 | `test_concentration_predictions.csv` | Reference and predicted concentrations by analyte |
 | `test_relative_errors.xlsx` | Absolute relative errors in percent |
 | `concentration_scatter_plots.png`, `classification_confusion_matrices.png`, `relative_error_boxplots.png` | Evaluation figures |
 
-**Reading the exported tables.** Both tables preserve one row per test `Sample_ID`. Each analyte has its own reference-positive subset. Blank cells indicate that the reference concentration was at or below the threshold. A zero prediction for a reference-positive sample remains in the tables, regression metrics and plots. The default split retains all 2,493 As, 2,463 Cr, 2,527 Pb, 2,486 PFBA, 2,467 PFOA and 2,471 PFOS reference-positive records.
+**Reading the concentration and relative error tables.** Both tables preserve one row per test `Sample_ID`. Each analyte has its own reference-positive subset. Blank cells indicate that the reference concentration was at or below the threshold. A zero prediction for a reference-positive sample remains in the tables, regression metrics and plots. The default split retains all 2,493 As, 2,463 Cr, 2,527 Pb, 2,486 PFBA, 2,467 PFOA and 2,471 PFOS reference-positive records.
 
 The script writes the following files to `results/interpretability/` when interpretation is enabled.
 

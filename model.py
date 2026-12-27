@@ -20,8 +20,10 @@ import matplotlib.pyplot as plt
 import seaborn as sns
 from sklearn.model_selection import train_test_split
 from sklearn.preprocessing import StandardScaler, MinMaxScaler, MaxAbsScaler
-from sklearn.metrics import accuracy_score, f1_score, r2_score, mean_squared_error, mean_absolute_error, \
-    confusion_matrix
+from sklearn.metrics import (
+    accuracy_score, confusion_matrix, mean_absolute_error, mean_squared_error,
+    precision_recall_fscore_support, r2_score,
+)
 from scipy.signal import savgol_filter
 from scipy.stats import spearmanr
 from matplotlib.colors import LinearSegmentedColormap
@@ -273,11 +275,15 @@ def load_data_and_preprocess():
     if not spec_df.index.is_unique or spec_df.index.hasnans or not spec_df.index.equals(reg_df.index):
         raise ValueError("Spectra and concentrations need matching unique sample IDs in the same order.")
 
-    hms_cols = [c for c in CONFIG["HMS_COLS"] if c in reg_df.columns]
-    pfas_cols = [c for c in CONFIG["PFAS_COLS"] if c in reg_df.columns]
-
+    hms_cols = CONFIG["HMS_COLS"]
+    pfas_cols = CONFIG["PFAS_COLS"]
     all_cols = hms_cols + pfas_cols
-    y_reg_all = reg_df[all_cols].values.astype(float)
+    missing = [name for name in all_cols if name not in reg_df.columns]
+    if missing:
+        raise ValueError(f"Missing required concentration columns: {', '.join(missing)}")
+    y_reg_all = reg_df[all_cols].to_numpy(dtype=float)
+    if not np.isfinite(y_reg_all).all():
+        raise ValueError("Concentration labels must be finite, with no missing values.")
     y_cls_all = (y_reg_all > CONFIG["EPSILON"]).astype(float)
 
     X_temp, X_test, y_cls_temp, y_cls_test, y_reg_temp, y_reg_test, _, test_ids = train_test_split(
@@ -361,7 +367,7 @@ def train_expert(model, train_loader, val_loader, epochs, task, target_idx=None,
     ALPHA_PHYSICS = 0.01  # Weight of the spectral reconstruction loss
 
     save_path = os.path.join(CONFIG["SAVE_DIR"], save_name)
-    best_val_loss = float('inf')
+    best_val_loss = None
     patience_counter = 0
 
     print(f"\nTraining {save_name} (task: {task})...")
@@ -431,10 +437,10 @@ def train_expert(model, train_loader, val_loader, epochs, task, target_idx=None,
             print(
                 f"  - Epoch [{epoch + 1:3d}/{epochs}] | Train Loss: {train_loss:.5f} | Val Loss: {val_loss:.5f} | LR: {current_lr:.6f}")
 
-        if val_loss < best_val_loss:
+        if np.isfinite(val_loss) and (best_val_loss is None or val_loss < best_val_loss):
+            torch.save(model.state_dict(), save_path)
             best_val_loss = val_loss
             patience_counter = 0
-            torch.save(model.state_dict(), save_path)
         else:
             patience_counter += 1
 
@@ -442,6 +448,10 @@ def train_expert(model, train_loader, val_loader, epochs, task, target_idx=None,
             print(f"  - No improvement in validation loss for {CONFIG['PATIENCE']} epochs. Stopping at epoch {epoch + 1}.")
             break
 
+    if best_val_loss is None:
+        raise RuntimeError(
+            f"No finite validation loss for {task} in this run. Refusing to load {save_name}."
+        )
     print(f"  - Restoring the best weights from {save_name} (validation loss: {best_val_loss:.5f})")
     model.load_state_dict(torch.load(save_path))
     return model
@@ -506,8 +516,20 @@ def evaluate_pipeline(model_cls, model_hms, model_pfas, test_loader, hms_cols, p
 
     print("\n------ Classification metrics ------")
     print(f"  - Exact match accuracy: {accuracy_score(y_cls_test, y_cls_pred_final):.5f}")
-    for i, name in enumerate(all_cols):
-        print(f"    * [{name:6s}]: Acc = {accuracy_score(y_cls_test[:, i], y_cls_pred_final[:, i]):.5f}")
+    precision, recall, f1, _ = precision_recall_fscore_support(
+        y_cls_test, y_cls_pred_final, average=None, zero_division=0
+    )
+    classification = pd.DataFrame({
+        "Accuracy": (y_cls_test == y_cls_pred_final).mean(axis=0),
+        "Precision": precision,
+        "Recall": recall,
+        "F1-score": f1,
+    }, index=pd.Index(all_cols, name="Analyte"))
+    classification.loc["Macro average"] = classification.mean(axis=0)
+    print(classification.to_string(float_format=lambda value: f"{value:.5f}"))
+    classification.to_csv(
+        os.path.join(save_dir, "test_classification_metrics.csv"), encoding="utf-8-sig"
+    )
 
     print("\n------ Regression metrics ------")
     # Keep one row per test sample. Missing cells mean the reference was not positive.
@@ -532,7 +554,7 @@ def evaluate_pipeline(model_cls, model_hms, model_pfas, test_loader, hms_cols, p
         # ===============================
         # Absolute relative error (%)
         # ===============================
-        re = np.abs(y_true - y_pred) / (np.abs(y_true) + 1e-6) * 100
+        re = np.abs(y_true - y_pred) / y_true * 100
 
         # ===============================
         # Regression metrics
